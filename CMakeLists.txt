@@ -107,6 +107,11 @@ if(MOPT_LIBOMP AND OpenMP_CXX_FOUND AND EXISTS ${MOPT_LLVM_BIN}/libomp.dll)
 endif()
 
 enable_testing()
+if(PROJECT_IS_TOP_LEVEL)
+  add_executable(meshlet-optimizer-tests tests/LevelTests.cpp)
+  target_link_libraries(meshlet-optimizer-tests PRIVATE mopt_core)
+  add_test(NAME levels COMMAND meshlet-optimizer-tests)
+endif()
 add_test(NAME metasphere
          COMMAND meshlet-optimizer ${CMAKE_CURRENT_SOURCE_DIR}/assets/model/metasphere.ply
                  -o ${CMAKE_CURRENT_BINARY_DIR}/test/metasphere.mlod --check --check-cracks)

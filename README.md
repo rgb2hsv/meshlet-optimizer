@@ -64,8 +64,10 @@ cmake --build --preset ninja
 ctest --preset ninja
 ```
 
-The test runs the metasphere with `--check --check-cracks`, which fails unless the `.mlod` was written and no
-pair of levels cracks.
+One test runs the metasphere with `--check --check-cracks`, which fails unless the `.mlod` was written and no
+pair of levels cracks. The other (`tests/LevelTests.cpp`) checks remeshing and levels on small made-up meshes,
+including layers joined by tunnels: no edge may have more than two faces, the open edges have to stay the same,
+and no pair of levels may crack.
 
 ## Options
 
@@ -95,6 +97,7 @@ pair of levels cracks.
 | `src/flattening` | `ChartLayout`, `Mosaic`, and the flattening functions (mosaic build, planar start, LSCM), `ChartBinPack` (charts packed into the unit square) |
 | `src/hierarchy` | `MeshletBuilder` (every stage of the build, in order), `RegionHierarchy`, remeshing, border simplification, crack check |
 | `src/mlod` | `MlodWriter`: the levels as the viewer's meshlet DAG |
+| `tests` | Tests of the level stages |
 | `assets/model` | `metasphere.ply`, the test model |
 
 ## Conventions

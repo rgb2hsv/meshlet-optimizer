@@ -686,6 +686,7 @@ bool MeshletBuilder::reconstituteLevel()
 {
     MeshletBuilder& builder = *this;
     LevelWork& work = WorkAt(builder, "LevelReconstitute", true);
+    work.resampler->splitRepeatedEdges();
     work.surface = work.resampler->reconstitute();
     // Region index -> group (mosaic id).
     const std::vector<Mosaic>& mosaics = work.layout->mosaics;

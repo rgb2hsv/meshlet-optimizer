@@ -28,7 +28,7 @@
  *            noise and CVT and is instead simplified in 3D by MeshDecimation
  *            down to the same interior count, its boundary vertices locked.
  *            So is any region whose triangulation does not reproduce its
- *            boundary.
+ *            boundary, edge by edge and in the same directions.
  *   lift()   Interior points to 3D by barycentric interpolation in the UV
  *            triangle containing them, region by region. A region where any
  *            lifted triangle faces against the original surface under it (a
@@ -36,6 +36,13 @@
  *   project()
  *            New interior vertices moved onto the true surface by a
  *            projector (meshlet-optimizer: the closest point on the input).
+ *   splitRepeatedEdges()
+ *            Regions are triangulated one at a time, so a new edge between
+ *            two boundary vertices can repeat another region's edge between
+ *            the same two, e.g. on the other side of a small hole or tunnel.
+ *            Welding would merge them into an edge with more than two faces.
+ *            Such edges get a vertex on them, which does not change the
+ *            surface.
  *   reconstitute()
  *            The regions welded back into one mesh along their shared
  *            boundary vertices.
@@ -105,6 +112,7 @@ public:
     void triangulate();
     void lift();
     void project(const SurfaceProjector& projector);
+    void splitRepeatedEdges();
     ResampledSurface reconstitute() const;
 
     int regionCount() const { return static_cast<int>(regions_.size()); }
@@ -148,6 +156,8 @@ private:
     bool foldsOver(const Region& region) const;
     // Does any lifted triangle face against the original face under it?
     bool liftFoldsOver(const Region& region) const;
+    // Are the triangles' open edges exactly the region's boundary edges, in the same directions?
+    bool keepsBoundary(const Region& region) const;
     // MeshDecimation of the region in 3D with its boundary locked; false if
     // it could not be done.
     bool decimate(Region& region) const;

@@ -12,7 +12,8 @@
 //     triangulateLevel()     constrained Delaunay triangulation per region
 //     liftLevel()            barycentric lift of the new points to 3D
 //     projectLevel()         new interior vertices snapped onto the input surface
-//     reconstituteLevel()    regions welded back into one mesh, stored as the new level
+//     reconstituteLevel()    edges repeated between regions split, regions welded back into one mesh, stored as
+//                            the new level
 //     splitLevel()           regions over splitAboveFaces triangles split in two
 //     simplifyLevelBorders() (simplifyBorders) the level's region borders coarsened, finer levels kept on them
 //   fixFlatTriangles()     flat triangles left by snapping flipped or split

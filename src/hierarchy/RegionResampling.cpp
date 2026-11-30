@@ -17,6 +17,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <map>
 #include <random>
 #include <unordered_map>
 #include <unordered_set>
@@ -502,6 +503,9 @@ void RegionResampler::triangulate()
                 if (region.mirrored) std::swap(o[1], o[2]);
                 region.triangles.push_back(o);
             }
+            // The area cannot tell when a thin gap in the region is inside
+            // out, which attaches faces to the wrong sides of it.
+            if (!keepsBoundary(region)) needsDecimation[r] = 1;
         } catch (const std::exception&) {
             needsDecimation[r] = 1;
         }
@@ -570,6 +574,18 @@ void RegionResampler::lift()
     }
 }
 
+bool RegionResampler::keepsBoundary(const Region& region) const
+{
+    // Uses of each edge a-b: +1 for each triangle along a -> b, -1 along b -> a.
+    std::map<std::pair<int, int>, int> net;
+    const auto add = [&net](int a, int b, int count) { a < b ? net[{a, b}] += count : net[{b, a}] -= count; };
+    for (const Tri& t : region.triangles) {
+        for (int k = 0; k < 3; k++) add(t[k], t[(k + 1) % 3], 1);
+    }
+    for (const auto& [a, b] : region.boundaryEdges) add(region.boundaryIndex[a], region.boundaryIndex[b], -1);
+    return std::all_of(net.begin(), net.end(), [](const auto& e) { return e.second == 0; });
+}
+
 Vector2f RegionResampler::texcoordAt(const Region& region, const Vector3f& p) const
 {
     float best = std::numeric_limits<float>::max();
@@ -631,6 +647,73 @@ void RegionResampler::project(const SurfaceProjector& projector)
         Region& region = regions_[r];
         if (region.failed) continue;
         for (Vector3f& p : region.interiorPos) p = projector(p);
+    }
+}
+
+void RegionResampler::splitRepeatedEdges()
+{
+    // Edges between two boundary vertices, by their cut-mesh ids: are they on
+    // a region's boundary, and which regions have them inside?
+    struct Uses {
+        bool onBoundary = false;
+        std::vector<int> inside;
+    };
+    using Key = std::pair<uint32_t, uint32_t>;
+    std::map<Key, Uses> edges;  // ordered, so the new vertices' order does not vary
+    const auto keyOf = [](const Region& region, int a, int b) {
+        return Key(std::minmax(region.boundary[a], region.boundary[b]));
+    };
+    const int regionCount = static_cast<int>(regions_.size());
+    for (int r = 0; r < regionCount; r++) {
+        const Region& region = regions_[r];
+        std::map<Key, int> faces;
+        for (const Tri& t : region.triangles) {
+            for (int k = 0; k < 3; k++) {
+                const int a = t[k], b = t[(k + 1) % 3];
+                if (a >= 0 && b >= 0) faces[keyOf(region, a, b)]++;
+            }
+        }
+        for (const auto& [a, b] : region.boundaryEdges) {
+            const Key key = keyOf(region, region.boundaryIndex[a], region.boundaryIndex[b]);
+            edges[key].onBoundary = true;
+            faces.erase(key);
+        }
+        // More than two faces inside one region were there before (a
+        // non-manifold input), so they are left alone.
+        for (const auto& [key, count] : faces) {
+            if (count == 2) edges[key].inside.push_back(r);
+        }
+    }
+    for (const auto& [key, uses] : edges) {
+        // One edge can stay as it is: the boundary one, or the first region's.
+        // The other regions' vertices are spread out, so no two coincide.
+        const size_t kept = uses.onBoundary ? 0 : 1;
+        for (size_t i = kept; i < uses.inside.size(); i++) {
+            Region& region = regions_[uses.inside[i]];
+            const float t = static_cast<float>(i - kept + 1) / (uses.inside.size() - kept + 1);
+            region.interiorPos.push_back(positions_[key.first] + t * (positions_[key.second] - positions_[key.first]));
+            const int added = -static_cast<int>(region.interiorPos.size());
+            if (hasTexcoords_) {
+                Vector2f ends[2];
+                for (size_t b = 0; b < region.boundary.size(); b++) {
+                    if (region.boundary[b] == key.first) ends[0] = region.texcoord[region.boundaryLocal[b]];
+                    if (region.boundary[b] == key.second) ends[1] = region.texcoord[region.boundaryLocal[b]];
+                }
+                region.interiorTexcoord.push_back(ends[0] + t * (ends[1] - ends[0]));
+            }
+            const size_t triangleCount = region.triangles.size();
+            for (size_t f = 0; f < triangleCount; f++) {
+                for (int k = 0; k < 3; k++) {
+                    const int a = region.triangles[f][k], b = region.triangles[f][(k + 1) % 3];
+                    if (a < 0 || b < 0 || keyOf(region, a, b) != key) continue;
+                    Tri other = region.triangles[f];
+                    other[k] = added;
+                    region.triangles[f][(k + 1) % 3] = added;
+                    region.triangles.push_back(other);
+                    break;
+                }
+            }
+        }
     }
 }
 
