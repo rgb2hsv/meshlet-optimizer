@@ -7,9 +7,14 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace mopt
 {
@@ -173,10 +178,14 @@ void PlaceIsometricTriangles(const Mesh& mesh, const std::vector<int>& faceRegio
 // Two overlapping triangles f and g of a region: n, the axis along which they overlap least, pointing from f to
 // g; depth, how far they overlap along it; point, the centroid of their overlap (where the impulse acts).
 struct Contact {
-    uint32_t f, g;
+    uint32_t f, g;  // the region's bodies (local indices)
     Vec2d n, point;
     double depth;
 };
+
+// Regions with at least this many triangles are simulated one at a time, each spreading its contact tests
+// over all threads; smaller ones run side by side, one per thread.
+constexpr size_t kLargeRegion = 2000;
 
 // ---- Triangle-triangle intersection in 2D, specialized from Geometric Tools (David Eberly,
 // GTE/Mathematics/IntrTriangle2Triangle2.h and IntrConvexPolygonHyperplane.h, Boost Software License 1.0) to
@@ -312,21 +321,44 @@ Triangle2 CounterClockwise(Triangle2 t)
 }
 
 // Every pair of a region's triangles (now: their current UVs, in the order of faces) that overlap at all.
-std::vector<Contact> FindContacts(const std::vector<uint32_t>& faces, const std::vector<Triangle2>& now)
+// Overlapping triangle pairs. Candidates (bounding boxes overlap) come from a sort-and-sweep along the wider
+// axis, then are tested in (i, j) order, so the contacts are the same, in the same order, as testing every
+// pair. With `parallel`, the tests are spread over the threads.
+std::vector<Contact> FindContacts(const std::vector<Triangle2>& now, bool parallel)
 {
-    std::vector<std::pair<Vec2d, Vec2d>> boxes(faces.size());
-    for (size_t i = 0; i < faces.size(); i++) {
+    const size_t n = now.size();
+    std::vector<std::pair<Vec2d, Vec2d>> boxes(n);
+    Vec2d lo = Vec2d::Constant(std::numeric_limits<double>::infinity()), hi = -lo;
+    for (size_t i = 0; i < n; i++) {
         const Triangle2& t = now[i];
         boxes[i] = {t[0].cwiseMin(t[1]).cwiseMin(t[2]), t[0].cwiseMax(t[1]).cwiseMax(t[2])};
+        lo = lo.cwiseMin(boxes[i].first);
+        hi = hi.cwiseMax(boxes[i].second);
     }
-    std::vector<Contact> contacts;
-    for (size_t i = 0; i < faces.size(); i++) {
-        for (size_t j = i + 1; j < faces.size(); j++) {
-            if ((boxes[i].second.array() < boxes[j].first.array()).any() || (boxes[j].second.array() < boxes[i].first.array()).any()) continue;
-            const TriangleOverlap o = OverlapOf(now[i], now[j]);
-            if (!(o.depth > 0.0)) continue;
-            contacts.push_back({faces[i], faces[j], o.axis, o.center, o.depth});
+    const int axis = (hi - lo).x() >= (hi - lo).y() ? 0 : 1, other = 1 - axis;
+    std::vector<uint32_t> order(n);
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return boxes[a].first[axis] < boxes[b].first[axis] || (boxes[a].first[axis] == boxes[b].first[axis] && a < b);
+    });
+    std::vector<std::pair<uint32_t, uint32_t>> candidates;
+    for (size_t k = 0; k < n; k++) {
+        const uint32_t i = order[k];
+        for (size_t l = k + 1; l < n && !(boxes[i].second[axis] < boxes[order[l]].first[axis]); l++) {
+            const uint32_t j = order[l];
+            if (boxes[i].second[other] < boxes[j].first[other] || boxes[j].second[other] < boxes[i].first[other]) continue;
+            candidates.emplace_back(std::min(i, j), std::max(i, j));
         }
+    }
+    std::sort(candidates.begin(), candidates.end());
+    std::vector<TriangleOverlap> overlap(candidates.size());
+    const long count = static_cast<long>(candidates.size());
+#pragma omp parallel for schedule(static) if (parallel && count > 1024)
+    for (long c = 0; c < count; c++) overlap[c] = OverlapOf(now[candidates[c].first], now[candidates[c].second]);
+    std::vector<Contact> contacts;
+    for (size_t c = 0; c < candidates.size(); c++) {
+        const TriangleOverlap& o = overlap[c];
+        if (o.depth > 0.0) contacts.push_back({candidates[c].first, candidates[c].second, o.axis, o.center, o.depth});
     }
     return contacts;
 }
@@ -334,7 +366,7 @@ std::vector<Contact> FindContacts(const std::vector<uint32_t>& faces, const std:
 // Step 2 for one region (see IsometricUvs.hpp): the triangles as rigid bodies, held together by the springs
 // and, with enforceNoOverlaps, repelling each other where they overlap.
 void SimulateRegion(const std::vector<uint32_t>& faces, const std::vector<CornerLink>& links, const IsometricUvParams& params,
-                    std::vector<Triangle2>& uv)
+                    std::vector<Triangle2>& uv, bool parallel)
 {
     const size_t count = faces.size();
     if (count < 2) return;
@@ -365,6 +397,9 @@ void SimulateRegion(const std::vector<uint32_t>& faces, const std::vector<Corner
         b.inverseInertia = (b.mass > 0.0 && moment > 0.0) ? 12.0 / (b.mass * moment) : 0.0;
         index[faces[i]] = i;
     }
+    // The springs' bodies, looked up once.
+    std::vector<std::pair<size_t, size_t>> linkBodies(links.size());
+    for (size_t l = 0; l < links.size(); l++) linkBodies[l] = {index.at(links[l].faceA), index.at(links[l].faceB)};
     const auto pointVelocity = [](const Body& b, const Vec2d& r) { return Vec2d(b.velocity + b.spin * Perp(r)); };
     const double dt = 1.0;
 
@@ -375,7 +410,7 @@ void SimulateRegion(const std::vector<uint32_t>& faces, const std::vector<Corner
         std::vector<Contact> contacts;
         // Springs alone while relaxing: repelling the heavily overlapping triangles of the placement would scatter
         // them before the springs have arranged them.
-        if (params.enforceNoOverlaps && !relaxing) contacts = FindContacts(faces, now);
+        if (params.enforceNoOverlaps && !relaxing) contacts = FindContacts(now, parallel);
         if (!relaxing) {
             double deepest = 0.0;
             for (const Contact& h : contacts) deepest = std::max(deepest, h.depth);
@@ -387,8 +422,9 @@ void SimulateRegion(const std::vector<uint32_t>& faces, const std::vector<Corner
             b.torque = b.angularImpulse = 0.0;
         }
         const double stiffness = relaxing ? params.springStiffness : params.repelSpringStiffness;
-        for (const CornerLink& l : links) {
-            Body &A = bodies[index.at(l.faceA)], &B = bodies[index.at(l.faceB)];
+        for (size_t li = 0; li < links.size(); li++) {
+            const CornerLink& l = links[li];
+            Body &A = bodies[linkBodies[li].first], &B = bodies[linkBodies[li].second];
             const Vec2d pa = uv[l.faceA][l.cornerA], pb = uv[l.faceB][l.cornerB];
             // On corner a, toward b; scaled by the lighter body's mass so a small triangle is not flung about.
             const Vec2d F = stiffness * l.weight * std::min(A.mass, B.mass) * (pb - pa);
@@ -398,7 +434,7 @@ void SimulateRegion(const std::vector<uint32_t>& faces, const std::vector<Corner
             B.torque -= Cross(pb - B.center, F);
         }
         for (const Contact& h : contacts) {
-            Body &A = bodies[index.at(h.f)], &B = bodies[index.at(h.g)];
+            Body &A = bodies[h.f], &B = bodies[h.g];
             const Vec2d rA = h.point - A.center, rB = h.point - B.center;
             const double vn = (pointVelocity(B, rB) - pointVelocity(A, rA)).dot(h.n);
             const double rAn = Cross(rA, h.n), rBn = Cross(rB, h.n);
@@ -497,9 +533,17 @@ void MakeIsometricUvs(const Mesh& mesh, const std::vector<int>& faceRegion, std:
     for (const CornerLink& l : SharedAtlasCorners(mesh, faceRegion)) regionLinks[faceRegion[l.faceA]].push_back(l);
     std::vector<std::pair<const std::vector<uint32_t>*, const std::vector<CornerLink>*>> regions;
     for (const auto& [region, faces] : regionFaces) regions.emplace_back(&faces, &regionLinks[region]);
+    // Small regions side by side, one per thread (largest first, for balance); then the large ones one at a
+    // time, each using all the threads.
+    std::stable_sort(regions.begin(), regions.end(),
+                     [](const auto& a, const auto& b) { return a.first->size() > b.first->size(); });
+    const auto large = std::partition_point(regions.begin(), regions.end(),
+                                            [](const auto& r) { return r.first->size() >= kLargeRegion; });
+    const long largeCount = static_cast<long>(large - regions.begin());
     const long regionCount = static_cast<long>(regions.size());
 #pragma omp parallel for schedule(dynamic)
-    for (long i = 0; i < regionCount; i++) SimulateRegion(*regions[i].first, *regions[i].second, params, uv);
+    for (long i = largeCount; i < regionCount; i++) SimulateRegion(*regions[i].first, *regions[i].second, params, uv, false);
+    for (long i = 0; i < largeCount; i++) SimulateRegion(*regions[i].first, *regions[i].second, params, uv, true);
 
     if (params.fitToAtlas) {
         // Step 3: each region turned, scaled uniformly and moved so it fits tightly inside its atlas chart's

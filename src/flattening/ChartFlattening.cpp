@@ -586,10 +586,13 @@ void SolveLeastSquares(const Eigen::SparseMatrix<double>& A, const Eigen::Vector
         X = direct.solve(Atb);
     }
     if (direct.info() != Eigen::Success) {
-        Eigen::ConjugateGradient<Eigen::SparseMatrix<double>, Eigen::Lower | Eigen::Upper> cg;
+        // Row-major with Lower | Upper: Eigen then runs the solver's matrix-vector products on all OpenMP
+        // threads (the same per-row sums as the column-major transpose it used before).
+        const Eigen::SparseMatrix<double, Eigen::RowMajor> AtaRows = AtA;
+        Eigen::ConjugateGradient<Eigen::SparseMatrix<double, Eigen::RowMajor>, Eigen::Lower | Eigen::Upper> cg;
         cg.setMaxIterations(iterations);
         cg.setTolerance(1e-12);
-        cg.compute(AtA);
+        cg.compute(AtaRows);
         X = cg.solveWithGuess(Atb, X);
     }
 }

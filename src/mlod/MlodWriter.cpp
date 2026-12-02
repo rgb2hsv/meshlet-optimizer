@@ -1,5 +1,6 @@
 #include <core/Check.hpp>
 #include <core/Types.hpp>
+#include <Eigen/Geometry>
 #include <hierarchy/RegionHierarchy.hpp>
 #include <mlod/MlodWriter.hpp>
 
@@ -259,9 +260,114 @@ float PointTriangleDistance(const V3& p, const V3& a, const V3& b, const V3& c)
     return (p - (a + ab * (vb * denom) + ac * (vc * denom))).norm();
 }
 
-// Largest distance from a vertex of `from` to the triangles of `to`.
+// Bounding-volume hierarchy over a set of triangles, for nearest-triangle queries.
+class TriangleBvh
+{
+public:
+    TriangleBvh(const Mesh& mesh, const std::vector<int>& faces) : mesh_(mesh), faces_(faces)
+    {
+        if (faces_.empty()) return;
+        centroids_.resize(faces_.size());
+        boxes_.resize(faces_.size());
+        for (size_t i = 0; i < faces_.size(); i++) {
+            const Vector3u t = mesh.triIndexes[faces_[i]];
+            const V3 &a = mesh.vertexLocations[t.x()], &b = mesh.vertexLocations[t.y()], &c = mesh.vertexLocations[t.z()];
+            boxes_[i] = Eigen::AlignedBox3f(a);
+            boxes_[i].extend(b);
+            boxes_[i].extend(c);
+            centroids_[i] = (a + b + c) / 3.0f;
+        }
+        order_.resize(faces_.size());
+        for (size_t i = 0; i < order_.size(); i++) order_[i] = static_cast<int>(i);
+        nodes_.reserve(2 * faces_.size() / kLeaf + 2);
+        build(0, static_cast<int>(order_.size()));
+    }
+
+    // Distance from p to the nearest triangle, computed exactly as the brute-force scan did (the same
+    // PointTriangleDistance, minimized over a superset of the triangles that can be nearest). Stops early, with
+    // some value <= stopAt, once one at most stopAt is found.
+    float nearest(const V3& p, float stopAt) const
+    {
+        float best = FLT_MAX;
+        if (nodes_.empty()) return best;
+        int stack[64];
+        int top = 0;
+        stack[top++] = 0;
+        while (top > 0) {
+            const Node& n = nodes_[stack[--top]];
+            // Pruned only when the box is clearly farther than the best so far (the slack absorbs rounding
+            // differences between the box and triangle distances).
+            const float boxDistance = std::sqrt(n.box.squaredExteriorDistance(p));
+            if (boxDistance > best * (1.0f + 1e-4f) + 1e-30f) continue;
+            if (n.count > 0) {
+                for (int k = n.first; k < n.first + n.count; k++) {
+                    const Vector3u t = mesh_.triIndexes[faces_[order_[k]]];
+                    best = std::min(best, PointTriangleDistance(p, mesh_.vertexLocations[t.x()], mesh_.vertexLocations[t.y()],
+                                                                mesh_.vertexLocations[t.z()]));
+                }
+                if (best <= stopAt) return best;
+                continue;
+            }
+            // Nearer child last, so it is visited first.
+            const float dl = nodes_[n.left].box.squaredExteriorDistance(p), dr = nodes_[n.right].box.squaredExteriorDistance(p);
+            if (top + 2 > 64) continue;  // cannot happen for balanced trees of < 2^60 leaves
+            if (dl < dr) {
+                stack[top++] = n.right;
+                stack[top++] = n.left;
+            } else {
+                stack[top++] = n.left;
+                stack[top++] = n.right;
+            }
+        }
+        return best;
+    }
+
+private:
+    static constexpr int kLeaf = 8;
+    struct Node {
+        Eigen::AlignedBox3f box;
+        int left = -1, right = -1, first = 0, count = 0;  // count > 0: leaf over order_[first, first + count)
+    };
+
+    int build(int first, int last)
+    {
+        const int index = static_cast<int>(nodes_.size());
+        nodes_.emplace_back();
+        Eigen::AlignedBox3f box, centers;
+        for (int k = first; k < last; k++) {
+            box.extend(boxes_[order_[k]]);
+            centers.extend(centroids_[order_[k]]);
+        }
+        nodes_[index].box = box;
+        if (last - first <= kLeaf) {
+            nodes_[index].first = first;
+            nodes_[index].count = last - first;
+            return index;
+        }
+        int axis;
+        centers.sizes().maxCoeff(&axis);
+        const int mid = (first + last) / 2;
+        std::nth_element(order_.begin() + first, order_.begin() + mid, order_.begin() + last,
+                         [&](int a, int b) { return centroids_[a][axis] < centroids_[b][axis]; });
+        const int left = build(first, mid);
+        const int right = build(mid, last);
+        nodes_[index].left = left;
+        nodes_[index].right = right;
+        return index;
+    }
+
+    const Mesh& mesh_;
+    const std::vector<int>& faces_;
+    std::vector<V3> centroids_;
+    std::vector<Eigen::AlignedBox3f> boxes_;
+    std::vector<int> order_;
+    std::vector<Node> nodes_;
+};
+
+// Largest distance from a vertex of `from` to the triangles of `to`. With `parallel`, the vertices are spread
+// over the threads (the result does not depend on how).
 float OneSidedDistance(const Mesh& fromMesh, const std::vector<int>& fromFaces, const Mesh& toMesh,
-                       const std::vector<int>& toFaces)
+                       const std::vector<int>& toFaces, bool parallel = false)
 {
     std::vector<uint32_t> verts;
     for (int f : fromFaces) {
@@ -270,17 +376,25 @@ float OneSidedDistance(const Mesh& fromMesh, const std::vector<int>& fromFaces, 
     }
     std::sort(verts.begin(), verts.end());
     verts.erase(std::unique(verts.begin(), verts.end()), verts.end());
+    const TriangleBvh bvh(toMesh, toFaces);
     float worst = 0.0f;
-    for (uint32_t v : verts) {
-        const V3 p = fromMesh.vertexLocations[v];
-        float best = FLT_MAX;
-        for (int f : toFaces) {
-            const Vector3u t = toMesh.triIndexes[f];
-            best = std::min(best, PointTriangleDistance(p, toMesh.vertexLocations[t.x()], toMesh.vertexLocations[t.y()],
-                                                        toMesh.vertexLocations[t.z()]));
-            if (best <= worst) break;  // cannot raise the maximum
+    const long count = static_cast<long>(verts.size());
+#ifdef _OPENMP
+#pragma omp parallel if (parallel && count > 1024)
+#endif
+    {
+        float local = 0.0f;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 256) nowait
+#endif
+        for (long i = 0; i < count; i++) {
+            // A vertex nearer than the maximum so far cannot raise it: its query may stop early.
+            local = std::max(local, bvh.nearest(fromMesh.vertexLocations[verts[i]], local));
         }
-        worst = std::max(worst, best);
+#ifdef _OPENMP
+#pragma omp critical
+#endif
+        worst = std::max(worst, local);
     }
     return worst;
 }
@@ -349,70 +463,111 @@ FaceMeshlets WholeMeshlet(const Mesh& mesh, const std::vector<uint32_t>& cornerV
 // fills grown at once by centroid distance, the smallest part claiming the
 // next face. Faces no fill reaches (pieces touching the rest only at a
 // vertex) join the smallest part.
-std::vector<std::vector<int>> PartitionEvenly(const Mesh& mesh, const std::vector<int>& faces, int k)
+// The faces' centroids and edge neighbours, built once per region for all of its partition attempts.
+struct FaceGraph {
+    std::vector<Vector3f> centroid;
+    std::vector<std::vector<int>> nbr;
+};
+
+FaceGraph BuildFaceGraph(const Mesh& mesh, const std::vector<int>& faces)
 {
     const int n = static_cast<int>(faces.size());
-    std::vector<Vector3f> centroid(n);
+    FaceGraph graph;
+    graph.centroid.resize(n);
     std::map<uint64_t, std::vector<int>> edgeFaces;
     for (int i = 0; i < n; i++) {
         const Vector3u t = mesh.triIndexes[faces[i]];
-        centroid[i] = (mesh.vertexLocations[t.x()] + mesh.vertexLocations[t.y()] + mesh.vertexLocations[t.z()]) / 3.0f;
+        graph.centroid[i] = (mesh.vertexLocations[t.x()] + mesh.vertexLocations[t.y()] + mesh.vertexLocations[t.z()]) / 3.0f;
         const uint32_t v[3] = {t.x(), t.y(), t.z()};
         for (int e = 0; e < 3; e++) {
             const uint32_t a = std::min(v[e], v[(e + 1) % 3]), b = std::max(v[e], v[(e + 1) % 3]);
             edgeFaces[(uint64_t(a) << 32) | b].push_back(i);
         }
     }
-    std::vector<std::vector<int>> nbr(n);
+    graph.nbr.resize(n);
     for (const auto& [key, fs] : edgeFaces) {
         for (int a : fs) {
             for (int b : fs) {
-                if (a != b) nbr[a].push_back(b);
+                if (a != b) graph.nbr[a].push_back(b);
             }
         }
     }
-    using Item = std::pair<float, int>;
-    using Heap = std::priority_queue<Item, std::vector<Item>, std::greater<Item>>;
-    // Distance from a set of seed faces, by centroid steps.
-    const auto distanceFrom = [&](const std::vector<int>& seeds) {
-        std::vector<float> d(n, FLT_MAX);
-        Heap heap;
-        for (int s : seeds) {
-            d[s] = 0.0f;
-            heap.push({0.0f, s});
-        }
-        while (!heap.empty()) {
-            const auto [dist, f] = heap.top();
-            heap.pop();
-            if (dist > d[f]) continue;
-            for (int g : nbr[f]) {
-                const float nd = dist + (centroid[g] - centroid[f]).norm();
-                if (nd < d[g]) {
-                    d[g] = nd;
-                    heap.push({nd, g});
-                }
+    return graph;
+}
+
+using DistanceItem = std::pair<float, int>;
+using DistanceHeap = std::priority_queue<DistanceItem, std::vector<DistanceItem>, std::greater<DistanceItem>>;
+
+// Lowers d (the distance, by centroid steps, from the seeds so far) to account for a new seed: a Dijkstra from
+// the seed that only spreads where it gets nearer. The result is the distance from all the seeds, as one run
+// from all of them would give.
+void AddSeed(const FaceGraph& graph, int seed, std::vector<float>& d)
+{
+    DistanceHeap heap;
+    d[seed] = 0.0f;
+    heap.push({0.0f, seed});
+    while (!heap.empty()) {
+        const auto [dist, f] = heap.top();
+        heap.pop();
+        if (dist > d[f]) continue;
+        for (int g : graph.nbr[f]) {
+            const float nd = dist + (graph.centroid[g] - graph.centroid[f]).norm();
+            if (nd < d[g]) {
+                d[g] = nd;
+                heap.push({nd, g});
             }
         }
-        return d;
-    };
+    }
+}
+
+// Farthest-point seeds of a region, grown on demand: the seeds for k parts are those for k - 1 plus one, so
+// one sequence serves every partition attempt.
+struct FarthestSeeds {
     std::vector<int> seeds;
+    std::vector<float> d;  // distance from the seeds so far
+    bool exhausted = false;
+
+    void grow(const FaceGraph& graph, int k)
     {
-        const std::vector<float> d = distanceFrom({0});
-        int farthest = 0;
-        for (int i = 0; i < n; i++) {
-            if (d[i] != FLT_MAX && d[i] > d[farthest]) farthest = i;
+        const int n = static_cast<int>(graph.centroid.size());
+        if (seeds.empty() && n > 0) {
+            // The first seed: the face farthest from face 0.
+            std::vector<float> fromZero(n, FLT_MAX);
+            AddSeed(graph, 0, fromZero);
+            int farthest = 0;
+            for (int i = 0; i < n; i++) {
+                if (fromZero[i] != FLT_MAX && fromZero[i] > fromZero[farthest]) farthest = i;
+            }
+            seeds.push_back(farthest);
+            d.assign(n, FLT_MAX);
+            AddSeed(graph, farthest, d);
         }
-        seeds.push_back(farthest);
-    }
-    while (static_cast<int>(seeds.size()) < k) {
-        const std::vector<float> d = distanceFrom(seeds);
-        int farthest = -1;
-        for (int i = 0; i < n; i++) {
-            if (d[i] != FLT_MAX && d[i] > 0.0f && (farthest < 0 || d[i] > d[farthest])) farthest = i;
+        while (!exhausted && static_cast<int>(seeds.size()) < k) {
+            int farthest = -1;
+            for (int i = 0; i < n; i++) {
+                if (d[i] != FLT_MAX && d[i] > 0.0f && (farthest < 0 || d[i] > d[farthest])) farthest = i;
+            }
+            if (farthest < 0) {
+                exhausted = true;  // fewer faces reachable than parts
+                break;
+            }
+            seeds.push_back(farthest);
+            AddSeed(graph, farthest, d);
         }
-        if (farthest < 0) break;  // fewer faces reachable than parts
-        seeds.push_back(farthest);
     }
+};
+
+std::vector<std::vector<int>> PartitionEvenly(const FaceGraph& graph, FarthestSeeds& farthestSeeds,
+                                              const std::vector<int>& faces, int k)
+{
+    const int n = static_cast<int>(faces.size());
+    const std::vector<Vector3f>& centroid = graph.centroid;
+    const std::vector<std::vector<int>>& nbr = graph.nbr;
+    using Item = DistanceItem;
+    using Heap = DistanceHeap;
+    farthestSeeds.grow(graph, k);
+    const std::vector<int> seeds(farthestSeeds.seeds.begin(),
+                                 farthestSeeds.seeds.begin() + std::min<size_t>(farthestSeeds.seeds.size(), size_t(k)));
     const int parts = static_cast<int>(seeds.size());
     std::vector<int> owner(n, -1), count(parts, 0);
     std::vector<Heap> heaps(parts);
@@ -558,10 +713,14 @@ bool mopt::WriteMlodFile(const std::filesystem::path& file, const std::vector<Lo
         for (const auto& [u, faces] : unitFaces[k]) units.push_back(u);
         std::vector<Sphere> spheres(units.size());
         std::vector<float> errors(units.size(), 0.0f);
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1)
-#endif
+        // Units side by side, one per thread; units over kLargeUnit faces afterwards, one at a time, each
+        // spreading its distance queries over the threads.
+        constexpr size_t kLargeUnit = 2000;
+        std::vector<int> small, large;
         for (int i = 0; i < static_cast<int>(units.size()); i++) {
+            (unitFaces[k].at(units[i]).size() >= kLargeUnit ? large : small).push_back(i);
+        }
+        const auto computeUnit = [&](int i, bool parallel) {
             const int u = units[i];
             const std::vector<int>& faces = unitFaces[k].at(u);
             std::vector<V3> points;
@@ -574,19 +733,27 @@ bool mopt::WriteMlodFile(const std::filesystem::path& file, const std::vector<Lo
             float e = 0.0f;
             if (k > 0) {
                 std::vector<int> childFaces;
-                for (int c : children[u]) {
+                // A lookup, not operator[]: this runs on several threads at once.
+                const auto ch = children.find(u);
+                for (int c : ch == children.end() ? std::vector<int>() : ch->second) {
                     childFaces.insert(childFaces.end(), facesOf[k - 1][c].begin(), facesOf[k - 1][c].end());
                     const int cu = unitOf(k - 1, c);
                     s = Merge(s, sphere[k - 1].at(cu));
                     e = std::max(e, unitError[k - 1].at(cu));
                 }
                 const Mesh& below = levels[k - 1].simplified;
-                e = std::max(e, OneSidedDistance(below, childFaces, mesh, faces));
-                e = std::max(e, OneSidedDistance(mesh, faces, below, childFaces));
+                e = std::max(e, OneSidedDistance(below, childFaces, mesh, faces, parallel));
+                e = std::max(e, OneSidedDistance(mesh, faces, below, childFaces, parallel));
             }
             spheres[i] = s;
             errors[i] = e;
-        }
+        };
+        const int smallCount = static_cast<int>(small.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+        for (int j = 0; j < smallCount; j++) computeUnit(small[j], false);
+        for (int i : large) computeUnit(i, true);
         for (size_t i = 0; i < units.size(); i++) {
             sphere[k][units[i]] = spheres[i];
             unitError[k][units[i]] = errors[i];
@@ -621,36 +788,61 @@ bool mopt::WriteMlodFile(const std::filesystem::path& file, const std::vector<Lo
         }
     }
 
-    // Clusters: each node's faces cut into meshlets, in group order.
+    // Each node's faces cut into meshlets: one meshlet per region, as large as the region. Only a region
+    // beyond the format's ceiling is split, into the fewest parts of about equal size that each fit
+    // (PartitionEvenly). Fewer than ceil(faces / kMeshletTriangleCeiling) parts always leave a part over the
+    // ceiling, so the search starts there. Regions are cut in parallel; the clusters are then written in group
+    // order.
+    std::vector<std::pair<size_t, int>> cutJobs;  // (group, node)
+    for (size_t g = 0; g < groups.size(); g++) {
+        for (int node : groupNodes[g].second) cutJobs.emplace_back(g, node);
+    }
+    std::vector<std::vector<FaceMeshlets>> cut(cutJobs.size());
+    {
+        const long jobCount = static_cast<long>(cutJobs.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+        for (long j = 0; j < jobCount; j++) {
+            const int k = groupNodes[cutJobs[j].first].first;
+            const Mesh& mesh = levels[k].simplified;
+            const std::vector<int>& faces = facesOf[k][cutJobs[j].second];
+            if (faces.empty()) continue;
+            std::vector<FaceMeshlets>& pieces = cut[j];
+            FaceMeshlets whole = WholeMeshlet(mesh, cornerVertex[k], faces);
+            if (!whole.meshlets.empty()) {
+                pieces.push_back(std::move(whole));
+                continue;
+            }
+            const FaceGraph graph = BuildFaceGraph(mesh, faces);
+            FarthestSeeds farthestSeeds;
+            const int fewest = std::max(2, static_cast<int>((faces.size() + kMeshletTriangleCeiling - 1) / kMeshletTriangleCeiling));
+            for (int parts = fewest; parts <= static_cast<int>(faces.size()); parts++) {
+                std::vector<FaceMeshlets> attempt;
+                bool fits = true;
+                for (const std::vector<int>& part : PartitionEvenly(graph, farthestSeeds, faces, parts)) {
+                    if (part.empty()) continue;
+                    attempt.push_back(WholeMeshlet(mesh, cornerVertex[k], part));
+                    fits &= !attempt.back().meshlets.empty();
+                    if (!fits) break;  // this many parts cannot work
+                }
+                if (fits) {
+                    pieces = std::move(attempt);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Clusters, in group order.
+    size_t cutJob = 0;
     for (size_t g = 0; g < groups.size(); g++) {
         const int k = groupNodes[g].first;
         const Mesh& mesh = levels[k].simplified;
         data.lodGroups.push_back({uint32_t(data.meshlets.size()), 0});
         for (int node : groupNodes[g].second) {
-            const std::vector<int>& faces = facesOf[k][node];
-            if (faces.empty()) continue;
-            // One meshlet per region, as large as the region. Only a region
-            // beyond the format's ceiling is split, into the fewest parts of
-            // about equal size that each fit (partitionEvenly).
-            std::vector<FaceMeshlets> pieces;
-            FaceMeshlets whole = WholeMeshlet(mesh, cornerVertex[k], faces);
-            if (!whole.meshlets.empty()) {
-                pieces.push_back(std::move(whole));
-            } else {
-                for (int parts = 2; parts <= static_cast<int>(faces.size()); parts++) {
-                    std::vector<FaceMeshlets> attempt;
-                    bool fits = true;
-                    for (const std::vector<int>& part : PartitionEvenly(mesh, faces, parts)) {
-                        if (part.empty()) continue;
-                        attempt.push_back(WholeMeshlet(mesh, cornerVertex[k], part));
-                        fits &= !attempt.back().meshlets.empty();
-                    }
-                    if (fits) {
-                        pieces = std::move(attempt);
-                        break;
-                    }
-                }
-            }
+            std::vector<FaceMeshlets>& pieces = cut[cutJob++];
+            if (facesOf[k][node].empty()) continue;
             const int u = unitOf(k, node);
             for (FaceMeshlets& piece : pieces)
                 for (meshopt_Meshlet m : piece.meshlets) {
