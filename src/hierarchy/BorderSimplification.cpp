@@ -85,7 +85,7 @@ struct Chain {
 };
 
 // Shortens region borders by collapsing border edges, shortest first, refusing collapses that fold
-// triangles, break the link condition or that the caller's trySnap rejects.
+// triangles, break the link condition or that the caller's trySnap or keepsFace rejects.
 class Collapser
 {
 public:
@@ -309,6 +309,9 @@ private:
             if (next.dot(now) <= 0.0f) return Verdict::Fold;
             const Vector3f n0 = normal0_[f];
             if (next.dot(n0) <= cosMaxTurn_ * next.norm() * n0.norm()) return Verdict::Fold;
+            if (params_.keepsFace &&
+                !params_.keepsFace(label_[f], {mesh_.vertexLocations[t[0]], mesh_.vertexLocations[t[1]], mesh_.vertexLocations[t[2]]}))
+                return Verdict::Fold;
         }
         return Verdict::Ok;
     }

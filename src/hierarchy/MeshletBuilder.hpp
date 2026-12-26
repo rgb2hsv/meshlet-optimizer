@@ -120,6 +120,11 @@ public:
     RegionHierarchy regionHierarchy;
     // The levels built so far, base first.
     std::vector<LodLevel> levels;
+    // Optional, set before build(): geometry kept as it is, with no levels of detail (a mesh's small pieces, say).
+    // It joins level 0 once the levels are built, each connected piece as a region of its own (so it gets charts in
+    // level 0's UV atlas), and is written as level-0 meshlets that nothing coarser replaces. With the input's own
+    // texture coordinates, it needs its own too (else they are 0).
+    Mesh fixedMesh;
     // Optional: moves a point near the surface onto it; resampled vertices are snapped with it.
     std::function<Vector3f(const Vector3f&)> projectToSurface;
 
@@ -252,6 +257,8 @@ private:
     // packed (ChartBinPack) into the unit square, aspect ratios kept, and stored as the level's per-corner
     // UVs. Every level has its own atlas; atlases of different levels overlap in UV space.
     bool buildUvAtlases();
+    // Appends fixedMesh to level 0 (see fixedMesh); regions from regionHierarchy.nodeCount(0) on.
+    bool appendFixedMesh();
 
     // After buildUvAtlases() (isometricUvs; only when it built the atlases, never over a mesh's own UVs): each
     // level's per-corner UVs made isometric per triangle and

@@ -15,6 +15,7 @@
 #include <LBFGSB.h>
 #include <Eigen/Core>
 #include <algorithm>
+#include <exception>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -287,6 +288,7 @@ void MeshletBuilder::build(const Mesh& input, const StatusHandler& status)
         stage("Flat triangles", [&] { return fixFlatTriangles(); });
         if (params_.relaxBorders) stage("Border relaxation", [&] { return relaxBorders(); });
     }
+    stage("Fixed pieces", [&] { return appendFixedMesh(); });
     stage("UV atlases", [&] { return buildUvAtlases(); });
     if (params_.isometricUvs) stage("Isometric UVs", [&] { return makeIsometricUvs(); });
     stage("Write " + mlodFile_.string(), [&] { return writeMlod(); });
@@ -591,7 +593,19 @@ bool MeshletBuilder::buildUvAtlases()
 {
     if (mesh.hasTexcoords()) return false;
     const ChartBinPack packer(params_.packPadding);
-    for (LodLevel& level : levels) {
+    // Levels are independent: each flattens and packs its own atlas, side by side on the threads (largest
+    // first). An exception is kept and rethrown after the loop, outside the parallel region.
+    std::vector<size_t> order(levels.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return levels[a].simplified.triIndexes.size() > levels[b].simplified.triIndexes.size();
+    });
+    std::vector<std::exception_ptr> failures(levels.size());
+    const long levelCount = static_cast<long>(levels.size());
+#pragma omp parallel for schedule(dynamic, 1)
+    for (long li = 0; li < levelCount; li++) {
+        try {
+        LodLevel& level = levels[order[li]];
         ChartLayout layout;
         layout.mesh = level.simplified;
         layout.mesh.texcoords.clear();
@@ -617,6 +631,60 @@ bool MeshletBuilder::buildUvAtlases()
         }
         const size_t missing = std::count(covered.begin(), covered.end(), 0);
         Expects(missing == 0, "Level {}: {} faces have no chart in the UV atlas", level.level, missing);
+        } catch (...) {
+            failures[order[li]] = std::current_exception();
+        }
+    }
+    for (const std::exception_ptr& failure : failures) {
+        if (failure) std::rethrow_exception(failure);
+    }
+    return true;
+}
+
+bool MeshletBuilder::appendFixedMesh()
+{
+    if (fixedMesh.triIndexes.empty() || levels.empty()) return false;
+    const Mesh& in = fixedMesh;
+    // Connected pieces (sharing vertices), by union-find.
+    std::vector<uint32_t> root(in.vertexLocations.size());
+    for (uint32_t v = 0; v < root.size(); v++) root[v] = v;
+    const auto find = [&root](uint32_t v) {
+        while (root[v] != v) v = root[v] = root[root[v]];
+        return v;
+    };
+    for (const Vector3u& t : in.triIndexes) {
+        for (int c = 1; c < 3; c++) root[find(t[c])] = find(t[0]);
+    }
+    LodLevel& level = levels.front();
+    Mesh& out = level.simplified;
+    const int firstRegion = regionHierarchy.nodeCount(0);
+    std::vector<int> pieceOf(root.size(), -1);
+    int pieces = 0;
+    for (uint32_t v = 0; v < root.size(); v++) {
+        int& piece = pieceOf[find(v)];
+        if (piece < 0) piece = pieces++;
+    }
+    const uint32_t base = static_cast<uint32_t>(out.vertexLocations.size());
+    const bool normals = out.vertexNormals.size() == out.vertexLocations.size();
+    const bool textured = out.hasTexcoords();
+    Mesh normalSource;
+    if (normals && in.vertexNormals.size() != in.vertexLocations.size()) {
+        normalSource = in;
+        normalSource.updateVertexNormals();
+    }
+    const Mesh& withNormals = normalSource.vertexLocations.empty() ? in : normalSource;
+    for (uint32_t v = 0; v < in.vertexLocations.size(); v++) {
+        out.vertexLocations.push_back(in.vertexLocations[v]);
+        if (normals) out.vertexNormals.push_back(withNormals.vertexNormals[v]);
+        level.simplifiedVertexRegion.push_back(firstRegion + pieceOf[find(v)]);
+    }
+    for (size_t f = 0; f < in.triIndexes.size(); f++) {
+        const Vector3u& t = in.triIndexes[f];
+        out.triIndexes.emplace_back(t.x() + base, t.y() + base, t.z() + base);
+        level.simplifiedFaceRegion.push_back(firstRegion + pieceOf[find(t.x())]);
+        if (textured) {
+            for (int c = 0; c < 3; c++) out.texcoords.push_back(in.hasTexcoords() ? in.texcoords[3 * f + c] : Vector2f::Zero());
+        }
     }
     return true;
 }
@@ -1436,8 +1504,15 @@ bool MeshletBuilder::relaxBorders()
     };
     std::vector<V3d> tangentOf(sliders.size());
     const auto positions = [&](const Eigen::VectorXd& x, std::vector<V3d>& pos) {
-        pos = base;
-        for (size_t i = 0; i < sliders.size(); i++) {
+        // Sliders and rings each set their own vertex, in parallel; attachments follow serially, coarsest
+        // first, since each depends on the ones it is attached to.
+        pos.resize(base.size());
+        const long baseCount = static_cast<long>(base.size());
+#pragma omp parallel for schedule(static)
+        for (long i = 0; i < baseCount; i++) pos[i] = base[i];
+        const long sliderCount = static_cast<long>(sliders.size());
+#pragma omp parallel for schedule(static)
+        for (long i = 0; i < sliderCount; i++) {
             const Slider& sl = sliders[i];
             const double s = x[sl.var];
             V3d t;
@@ -1449,7 +1524,12 @@ bool MeshletBuilder::relaxBorders()
             const double t = dr.var >= 0 ? x[dr.var] : dr.t;
             pos[dr.id] = (1.0 - t) * pos[dr.a] + t * pos[dr.b];
         }
-        for (const Ring& r : rings) pos[r.id] = r.origin + x[r.var] * r.t1 + x[r.var + 1] * r.t2;
+        const long ringCount = static_cast<long>(rings.size());
+#pragma omp parallel for schedule(static)
+        for (long i = 0; i < ringCount; i++) {
+            const Ring& r = rings[i];
+            pos[r.id] = r.origin + x[r.var] * r.t1 + x[r.var + 1] * r.t2;
+        }
     };
     // Every level's triangles with a border vertex, corners by identity (or
     // fixed, for interior vertices). Each level's energy is scaled by its mean
@@ -1550,10 +1630,13 @@ bool MeshletBuilder::relaxBorders()
         // Summed in a fixed order, so results do not depend on the thread count.
         double f = 0.0;
         for (double e : triE) f += e;
-        grad.assign(N, V3d::Zero());
+        grad.resize(N);
 #pragma omp parallel for schedule(dynamic, 256)
         for (int id = 0; id < N; id++) {
-            if (!moves[id]) continue;
+            if (!moves[id]) {
+                grad[id] = V3d::Zero();
+                continue;
+            }
             V3d sum = V3d::Zero();
             for (int ti : trisOf[id]) {
                 const Tri& t = tris[ti];
@@ -1573,8 +1656,14 @@ bool MeshletBuilder::relaxBorders()
             grad[dr.a] += (1.0 - t) * gd;
             grad[dr.b] += t * gd;
         }
-        for (size_t i = 0; i < sliders.size(); i++) g[sliders[i].var] += grad[sliders[i].id].dot(tangentOf[i]);
-        for (const Ring& r : rings) {
+        // Each slider and ring owns its variables: in parallel.
+        const long sliderCount = static_cast<long>(sliders.size());
+#pragma omp parallel for schedule(static)
+        for (long i = 0; i < sliderCount; i++) g[sliders[i].var] += grad[sliders[i].id].dot(tangentOf[i]);
+        const long ringCount = static_cast<long>(rings.size());
+#pragma omp parallel for schedule(static)
+        for (long i = 0; i < ringCount; i++) {
+            const Ring& r = rings[i];
             g[r.var] += grad[r.id].dot(r.t1);
             g[r.var + 1] += grad[r.id].dot(r.t2);
         }

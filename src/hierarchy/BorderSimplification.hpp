@@ -26,13 +26,15 @@
  * collapse breaking the link condition (the mesh would stop being
  * manifold); or one removing an ear, a face on the collapsed edge whose
  * other two edges are borders too (its region would change topology or
- * vanish). The vertex then stays.
+ * vanish); or one a remaining triangle's keepsFace refuses. The vertex then
+ * stays.
  */
 #pragma once
 
 #include <core/Check.hpp>
 #include <core/Types.hpp>
 
+#include <array>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -59,6 +61,11 @@ struct BorderSimplificationParams {
     // vertices onto the coarser border, and to refuse removals whose snap
     // would fold a finer triangle.
     std::function<bool(const std::vector<std::pair<uint32_t, Vector3f>>& snaps, uint32_t a, uint32_t b)> trySnap;
+    // When set, called for each remaining triangle around the moved vertex,
+    // with its region and its corners after the collapse (in its winding),
+    // once the fold checks pass. Returning false refuses the collapse, as a
+    // fold. Used to keep a triangle's texture coordinates from turning over.
+    std::function<bool(int region, const std::array<Vector3f, 3>& corners)> keepsFace;
 };
 
 // faceRegion: one region id (>= 0) per face. On return the collapsed faces
