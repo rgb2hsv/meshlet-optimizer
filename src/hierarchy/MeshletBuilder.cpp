@@ -288,6 +288,7 @@ void MeshletBuilder::build(const Mesh& input, const StatusHandler& status)
         stage("Flat triangles", [&] { return fixFlatTriangles(); });
         if (params_.relaxBorders) stage("Border relaxation", [&] { return relaxBorders(); });
     }
+    stage("Fixed pieces", [&] { return appendFixedMesh(); });
     stage("UV atlases", [&] { return buildUvAtlases(); });
     if (params_.isometricUvs) stage("Isometric UVs", [&] { return makeIsometricUvs(); });
     stage("Write " + mlodFile_.string(), [&] { return writeMlod(); });
@@ -636,6 +637,54 @@ bool MeshletBuilder::buildUvAtlases()
     }
     for (const std::exception_ptr& failure : failures) {
         if (failure) std::rethrow_exception(failure);
+    }
+    return true;
+}
+
+bool MeshletBuilder::appendFixedMesh()
+{
+    if (fixedMesh.triIndexes.empty() || levels.empty()) return false;
+    const Mesh& in = fixedMesh;
+    // Connected pieces (sharing vertices), by union-find.
+    std::vector<uint32_t> root(in.vertexLocations.size());
+    for (uint32_t v = 0; v < root.size(); v++) root[v] = v;
+    const auto find = [&root](uint32_t v) {
+        while (root[v] != v) v = root[v] = root[root[v]];
+        return v;
+    };
+    for (const Vector3u& t : in.triIndexes) {
+        for (int c = 1; c < 3; c++) root[find(t[c])] = find(t[0]);
+    }
+    LodLevel& level = levels.front();
+    Mesh& out = level.simplified;
+    const int firstRegion = regionHierarchy.nodeCount(0);
+    std::vector<int> pieceOf(root.size(), -1);
+    int pieces = 0;
+    for (uint32_t v = 0; v < root.size(); v++) {
+        int& piece = pieceOf[find(v)];
+        if (piece < 0) piece = pieces++;
+    }
+    const uint32_t base = static_cast<uint32_t>(out.vertexLocations.size());
+    const bool normals = out.vertexNormals.size() == out.vertexLocations.size();
+    const bool textured = out.hasTexcoords();
+    Mesh normalSource;
+    if (normals && in.vertexNormals.size() != in.vertexLocations.size()) {
+        normalSource = in;
+        normalSource.updateVertexNormals();
+    }
+    const Mesh& withNormals = normalSource.vertexLocations.empty() ? in : normalSource;
+    for (uint32_t v = 0; v < in.vertexLocations.size(); v++) {
+        out.vertexLocations.push_back(in.vertexLocations[v]);
+        if (normals) out.vertexNormals.push_back(withNormals.vertexNormals[v]);
+        level.simplifiedVertexRegion.push_back(firstRegion + pieceOf[find(v)]);
+    }
+    for (size_t f = 0; f < in.triIndexes.size(); f++) {
+        const Vector3u& t = in.triIndexes[f];
+        out.triIndexes.emplace_back(t.x() + base, t.y() + base, t.z() + base);
+        level.simplifiedFaceRegion.push_back(firstRegion + pieceOf[find(t.x())]);
+        if (textured) {
+            for (int c = 0; c < 3; c++) out.texcoords.push_back(in.hasTexcoords() ? in.texcoords[3 * f + c] : Vector2f::Zero());
+        }
     }
     return true;
 }

@@ -684,12 +684,25 @@ bool mopt::WriteMlodFile(const std::filesystem::path& file, const std::vector<Lo
 
     // Faces of each node, per level; units (a node and the halves split
     // from it) are what LOD selection swaps.
+    // Level 0 may also hold fixed pieces (MeshletBuilder::fixedMesh): regions past the tree's level-0 nodes, each
+    // written as a terminal level-0 group that nothing coarser replaces.
     std::vector<std::vector<std::vector<int>>> facesOf(levelCount);
     for (int k = 0; k < levelCount; k++) {
         facesOf[k].resize(tree.nodeCount(k));
         const std::vector<int>& faceRegion = levels[k].simplifiedFaceRegion;
-        for (size_t f = 0; f < faceRegion.size(); f++) facesOf[k][faceRegion[f]].push_back(static_cast<int>(f));
+        for (size_t f = 0; f < faceRegion.size(); f++) {
+            const int r = faceRegion[f];
+            if (r >= static_cast<int>(facesOf[k].size())) {
+                if (k > 0) {
+                    error = "level " + std::to_string(k) + " has a face outside the hierarchy";
+                    return false;
+                }
+                facesOf[k].resize(r + 1);
+            }
+            facesOf[k][r].push_back(static_cast<int>(f));
+        }
     }
+    const int treeNodes0 = tree.nodeCount(0);
     const auto unitOf = [&](int k, int node) { return tree.splitFrom[k][node]; };
     std::vector<std::map<int, std::vector<int>>> unitFaces(levelCount);
     for (int k = 0; k < levelCount; k++) {
@@ -787,6 +800,19 @@ bool mopt::WriteMlodFile(const std::filesystem::path& file, const std::vector<Lo
             groupNodes.push_back({k, nodes});
         }
     }
+    for (int piece = treeNodes0; piece < static_cast<int>(facesOf[0].size()); piece++) {
+        if (facesOf[0][piece].empty()) continue;
+        std::vector<V3> points;
+        for (int f : facesOf[0][piece]) {
+            const Vector3u t = base.triIndexes[f];
+            points.insert(points.end(), {base.vertexLocations[t.x()], base.vertexLocations[t.y()], base.vertexLocations[t.z()]});
+        }
+        clodGroup g = {};
+        g.depth = 0;
+        g.simplified = toBounds(SphereOf(points), FLT_MAX);
+        groups.push_back(g);
+        groupNodes.push_back({0, {piece}});
+    }
 
     // Each node's faces cut into meshlets: one meshlet per region, as large as the region. Only a region
     // beyond the format's ceiling is split, into the fewest parts of about equal size that each fit
@@ -843,7 +869,7 @@ bool mopt::WriteMlodFile(const std::filesystem::path& file, const std::vector<Lo
         for (int node : groupNodes[g].second) {
             std::vector<FaceMeshlets>& pieces = cut[cutJob++];
             if (facesOf[k][node].empty()) continue;
-            const int u = unitOf(k, node);
+            const int u = k > 0 ? unitOf(k, node) : -1;  // level 0 (and its fixed pieces) has no self error
             for (FaceMeshlets& piece : pieces)
                 for (meshopt_Meshlet m : piece.meshlets) {
                     meshopt_optimizeMeshlet(&piece.vertices[m.vertex_offset], &piece.triangles[m.triangle_offset],
